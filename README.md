@@ -27,5 +27,11 @@ En el repositorio de operación: **Settings → Secrets and variables → Action
 ## Restaurar
 1. Descargar el respaldo de Drive (`Respaldo ERP <empresa> AAAA-MM-DD HH.MM.tar.gz.gpg`).
 2. Descifrar: `gpg -d "<archivo>.tar.gz.gpg" | tar xz` (pide la frase de cifrado).
-3. Contenido: `erp.dump` (estructura y datos, esquemas `public` y `app`), `acceso_y_archivos.dump` (usuarios y fichas de archivos), `archivos/` (adjuntos con su ruta original) y `resumen_tablas.txt`.
-4. Restaurar en un proyecto de Supabase con la estructura del ERP: `pg_restore --no-owner --no-privileges -d "<cadena>" erp.dump` y luego `acceso_y_archivos.dump`; subir `archivos/` al depósito `archivos` respetando las rutas.
+3. Contenido: `erp.dump` (estructura y datos, esquemas `public` y `app`), `acceso_y_archivos.dump` (usuarios de acceso con contraseñas cifradas y fichas de archivos), `archivos/` (adjuntos con su ruta original) y `resumen_tablas.txt` (registros por tabla, para revisar sin restaurar).
+4. En un proyecto de Supabase con las migraciones del ERP aplicadas o vacío:
+   1. `pg_restore --no-owner --disable-triggers -d <conexión> acceso_y_archivos.dump` (primero los usuarios).
+   2. `pg_restore --no-owner -d <conexión> erp.dump` (si el proyecto ya tiene las migraciones, agregar `--data-only --disable-triggers`).
+   3. Subir la carpeta `archivos/` al depósito `archivos` con las mismas rutas.
+
+## Pruebas
+`EMPRESA_NOMBRE=Madiva node pruebas/test_retencion.mjs`: retención de Drive (7 recientes + el primero de cada mes; no toca archivos de otra empresa ni ajenos).
