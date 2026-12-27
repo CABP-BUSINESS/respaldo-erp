@@ -1,0 +1,246 @@
+# Herramienta de respaldo del ERP de CABP BUSINESS (procedimiento reutilizable).
+# Cada empresa lo ejecuta desde su propia cuenta de GitHub con un archivo como ejemplo/respaldo.yml:
+# los minutos y el espacio los consume la cuenta de la empresa. Este repositorio no contiene datos ni llaves.
+#
+# Respaldo diario de la base de datos, los usuarios y los archivos adjuntos, cifrado (AES-256), en dos lugares:
+#   1. Copia adicional en la cuenta que lo ejecuta (artefacto de Actions, 7 días).
+#   2. Google Drive de la empresa, carpeta «Respaldos ERP»: los 7 más recientes y uno por mes para siempre.
+# Al terminar registra el resultado en el ERP (Sistema → Exportar / respaldo). Ver README para restaurar.
+#
+# Secretos de la empresa (en su repositorio; se pasan con «secrets: inherit»):
+#   DB_URL               cadena de conexión "Session pooler" de su base (Supabase → Connect)
+#   SUPABASE_SECRET_KEY  clave secret de Supabase (Settings → API Keys)
+#   RESPALDO_CLAVE       frase para cifrar el respaldo
+#   DRIVE_CLIENT_ID, DRIVE_CLIENT_SECRET, DRIVE_REFRESH_TOKEN   autorización OAuth de su Google Drive (drive.file)
+#   GH_USO_TOKEN         opcional: informa en el ERP el uso del mes de la copia adicional
+name: Respaldo ERP
+
+on:
+  workflow_call:
+    inputs:
+      empresa:
+        description: Nombre corto de la empresa para los archivos («Respaldo ERP <empresa> …»)
+        type: string
+        required: true
+      supabase_url:
+        description: Dirección del proyecto de Supabase de la empresa
+        type: string
+        required: true
+      version:
+        description: Versión de la herramienta (rama o etiqueta de CABP-BUSINESS/respaldo-erp)
+        type: string
+        default: main
+
+jobs:
+  respaldo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SUPABASE_URL: ${{ inputs.supabase_url }}
+      # Para informar el avance al ERP (respaldo/avance.sh)
+      SUPABASE_SECRET: ${{ secrets.SUPABASE_SECRET_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: CABP-BUSINESS/respaldo-erp
+          ref: ${{ inputs.version }}
+          path: herramienta
+
+      - name: Informar inicio al ERP
+        run: herramienta/respaldo/avance.sh "Preparando" 10
+
+      - name: Verificar secretos
+        id: secretos
+        env:
+          A: ${{ secrets.DB_URL }}
+          B: ${{ secrets.SUPABASE_SECRET_KEY }}
+          C: ${{ secrets.RESPALDO_CLAVE }}
+        run: |
+          [ -n "$A" ] || { echo "::error::Falta el secreto DB_URL"; exit 1; }
+          [ -n "$B" ] || { echo "::error::Falta el secreto SUPABASE_SECRET_KEY"; exit 1; }
+          [ -n "$C" ] || { echo "::error::Falta el secreto RESPALDO_CLAVE"; exit 1; }
+
+      - name: Instalar cliente de PostgreSQL (17 o superior)
+        id: pg
+        run: |
+          # Forzar IPv4 y reintentos: el repositorio a veces falla por IPv6 en GitHub
+          echo 'Acquire::ForceIPv4 "true"; Acquire::Retries "5";' | sudo tee /etc/apt/apt.conf.d/99erp >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-common >/dev/null
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y >/dev/null
+          sudo apt-get install -y -qq postgresql-client-17 >/dev/null
+          PG=$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -1)
+          echo "PG=$PG" >> $GITHUB_ENV
+          $PG/pg_dump --version
+
+      - name: Exportar la base de datos
+        id: exportar
+        env:
+          DB_URL: ${{ secrets.DB_URL }}
+        run: |
+          herramienta/respaldo/avance.sh "Exportando la base de datos" 30
+          F=$(TZ=America/Lima date +%Y-%m-%d_%H%M)
+          echo "FECHA=$F" >> $GITHUB_ENV
+          mkdir -p salida/respaldo-$F
+          D=salida/respaldo-$F
+          # Si Supabase no responde un momento (p. ej. 16/12/2026: «auth_query secret check timed out»), se espera 60 s y se reintenta (3 intentos)
+          reintentar() { for i in 1 2 3; do "$@" && return 0; [ $i -lt 3 ] && { echo "::warning::Intento $i fallido; nuevo intento en 60 segundos" >&2; sleep 60; }; done; return 1; }
+          # Estructura y datos del ERP
+          reintentar $PG/pg_dump "$DB_URL" --schema=public --schema=app --no-owner --no-privileges -Fc -f $D/erp.dump
+          # Usuarios de acceso (con contraseñas cifradas) y fichas de archivos
+          reintentar $PG/pg_dump "$DB_URL" --data-only --table=auth.users --table=auth.identities --table=storage.objects -Fc -f $D/acceso_y_archivos.dump
+          # Lista de archivos adjuntos de este momento (después de las fichas): se descarga exactamente esta lista
+          reintentar $PG/psql "$DB_URL" -At -c "select name from storage.objects where bucket_id = 'archivos' order by name" > salida/archivos.lista
+          echo "Archivos en la lista: $(wc -l < salida/archivos.lista)"
+          # Resumen legible: cantidad de registros por tabla
+          reintentar $PG/psql "$DB_URL" -At -c "select relname || ': ' || n_live_tup from pg_stat_user_tables where schemaname = 'public' order by relname" > $D/resumen_tablas.txt
+          ls -la $D
+
+      - name: Uso del plan gratuito y actividad del proyecto
+        env:
+          DB_URL: ${{ secrets.DB_URL }}
+          SUPABASE_SECRET: ${{ secrets.SUPABASE_SECRET_KEY }}
+        run: |
+          # Consulta por la API: mantiene el proyecto con actividad (el plan gratuito
+          # se pausa tras 7 días sin uso)
+          COD=$(curl -s -o /tmp/r.txt -w "%{http_code}" "$SUPABASE_URL/storage/v1/bucket" -H "apikey: $SUPABASE_SECRET")
+          echo "Consulta a la API: HTTP $COD"; [ "$COD" = 200 ] || head -c 300 /tmp/r.txt
+          # Uso frente a los límites del plan gratuito (base 500 MB, archivos 1 GB)
+          $PG/psql "$DB_URL" -At -c "select 'Base de datos: ' || pg_size_pretty(pg_database_size(current_database())) || ' de 500 MB'" \
+            -c "select 'Archivos: ' || pg_size_pretty(coalesce(sum((metadata->>'size')::bigint), 0)) || ' de 1 GB (' || count(*) || ' archivos)' from storage.objects"
+          echo "### Uso del plan gratuito" >> $GITHUB_STEP_SUMMARY
+          $PG/psql "$DB_URL" -At -c "select '- Base de datos: ' || pg_size_pretty(pg_database_size(current_database())) || ' de 500 MB'" \
+            -c "select '- Archivos: ' || pg_size_pretty(coalesce(sum((metadata->>'size')::bigint), 0)) || ' de 1 GB (' || count(*) || ' archivos)' from storage.objects" >> $GITHUB_STEP_SUMMARY
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Descargar archivos adjuntos
+        id: archivos
+        env:
+          SUPABASE_SECRET: ${{ secrets.SUPABASE_SECRET_KEY }}
+          DB_URL: ${{ secrets.DB_URL }}
+        run: |
+          # Control por nombre: debe estar cada archivo de la lista tomada al exportar la base. Lo que se
+          # suba durante el respaldo entra en el del día siguiente.
+          ESPERADOS=$(wc -l < salida/archivos.lista)
+          herramienta/respaldo/avance.sh "Descargando archivos adjuntos" 50 "0 de $ESPERADOS"
+          AVANCE_TOTAL=$ESPERADOS NO_ENCONTRADOS=salida/no-encontrados.txt \
+            node herramienta/respaldo/descargar-archivos.mjs salida/respaldo-$FECHA/archivos salida/archivos.lista
+          (cd salida/respaldo-$FECHA/archivos && find . -type f | sed 's|^\./||' | sort) > salida/archivos.bajados
+          sort salida/archivos.lista > salida/archivos.esperados
+          comm -23 salida/archivos.esperados salida/archivos.bajados > salida/archivos.faltan
+          # Un archivo que no se encontró solo es aceptable si ya no existe en la base (se eliminó durante el respaldo)
+          ELIMINADOS=0; FALTAN=0
+          while IFS= read -r R; do
+            EXISTE=$($PG/psql "$DB_URL" -At -v r="$R" <<< "select count(*) from storage.objects where bucket_id = 'archivos' and name = :'r';")
+            if [ "$EXISTE" = 0 ]; then ELIMINADOS=$((ELIMINADOS+1)); echo "Eliminado durante el respaldo: $R"
+            else FALTAN=$((FALTAN+1)); echo "::error::No se descargó: $R"; fi
+          done < salida/archivos.faltan
+          BAJADOS=$(wc -l < salida/archivos.bajados)
+          echo "Archivos en la lista: $ESPERADOS · descargados: $BAJADOS · eliminados durante el respaldo: $ELIMINADOS"
+          [ "$ELIMINADOS" = 0 ] || echo "- Archivos eliminados durante el respaldo: $ELIMINADOS" >> $GITHUB_STEP_SUMMARY
+          [ "$FALTAN" = 0 ] || { echo "::error::No se descargaron $FALTAN archivos de la lista (ver arriba)"; exit 1; }
+
+      - name: Comprimir y cifrar
+        id: cifrar
+        env:
+          CLAVE: ${{ secrets.RESPALDO_CLAVE }}
+        run: |
+          herramienta/respaldo/avance.sh "Cifrando" 70
+          cd salida
+          tar czf respaldo-$FECHA.tar.gz respaldo-$FECHA
+          gpg --batch --yes --pinentry-mode loopback --passphrase "$CLAVE" --symmetric --cipher-algo AES256 -o respaldo-$FECHA.tar.gz.gpg respaldo-$FECHA.tar.gz
+          rm -rf respaldo-$FECHA respaldo-$FECHA.tar.gz
+          ls -la
+
+      - name: Informar etapa al ERP
+        run: herramienta/respaldo/avance.sh "Guardando la copia de seguridad" 80
+
+      - uses: actions/upload-artifact@v4
+        id: artefacto
+        continue-on-error: true   # si GitHub no acepta el archivo (espacio lleno), igual se sube a Drive
+        with:
+          name: respaldo-${{ env.FECHA }}
+          path: salida/respaldo-${{ env.FECHA }}.tar.gz.gpg
+          retention-days: 7
+          compression-level: 0
+
+      - name: Subir a Google Drive
+        id: drive
+        if: steps.cifrar.outcome == 'success'
+        continue-on-error: true
+        env:
+          DB_URL: ${{ secrets.DB_URL }}
+          DRIVE_CLIENT_ID: ${{ secrets.DRIVE_CLIENT_ID }}
+          DRIVE_CLIENT_SECRET: ${{ secrets.DRIVE_CLIENT_SECRET }}
+          DRIVE_REFRESH_TOKEN: ${{ secrets.DRIVE_REFRESH_TOKEN }}
+          EMPRESA_NOMBRE: ${{ inputs.empresa }}
+        run: |
+          herramienta/respaldo/avance.sh "Subiendo a Google Drive" 90
+          # La carpeta se identifica por su ID, guardado en el ERP (se crea la primera vez)
+          export DRIVE_CARPETA_ID=$($PG/psql "$DB_URL" -At -c "select valor->>'drive_carpeta_id' from public.configuracion where clave = 'respaldo' limit 1" || true)
+          node herramienta/respaldo/subir-drive.mjs salida/respaldo-$FECHA.tar.gz.gpg "$FECHA" salida/drive.json
+
+      - name: Eliminar respaldos de GitHub de más de 7 días
+        if: always() && steps.cifrar.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          LIMITE=$(date -u -d '7 days ago' +%Y-%m-%dT%H:%M:%SZ)
+          gh api --paginate "repos/${{ github.repository }}/actions/artifacts?per_page=100" \
+            --jq ".artifacts[] | select(.name | startswith(\"respaldo-\")) | select(.created_at < \"$LIMITE\") | \"\(.id) \(.name)\"" |
+          while read -r ID NOMBRE; do
+            gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$ID" && echo "Eliminado: $NOMBRE"
+          done
+
+      - name: Uso del mes de la copia adicional (almacenamiento de Actions)
+        id: uso_copia
+        if: always() && steps.cifrar.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GH_USO_TOKEN }}
+        run: |
+          # Llave opcional (fine-grained de la organización de la empresa, «Administration: read»). Sin ella no se informa el uso.
+          [ -n "$GH_TOKEN" ] || { echo "Sin GH_USO_TOKEN: no se informa el uso del mes"; exit 0; }
+          A=$(TZ=America/Lima date +%Y); M=$(TZ=America/Lima date +%-m); DIAS=$(TZ=America/Lima date -d "$A-$M-01 +1 month -1 day" +%d)
+          GBH=$(gh api "/organizations/${{ github.repository_owner }}/settings/billing/usage?year=$A&month=$M" \
+            --jq '[.usageItems[]? | select((.product | ascii_downcase) == "actions" and (.unitType | ascii_downcase | test("gigabyte"))) | .quantity] | add // 0')
+          USO=$(awk -v g="$GBH" -v d="$DIAS" 'BEGIN { printf "%.3f", g / (d * 24) }')
+          echo "Uso del mes: $GBH GB-hora = $USO GB (de 0.5 GB)"
+          echo "COPIA_USO_GB=$USO" >> $GITHUB_ENV
+
+      - name: Registrar el resultado en el ERP
+        if: always() && steps.pg.outcome == 'success'
+        env:
+          DB_URL: ${{ secrets.DB_URL }}
+          ORIGEN: ${{ github.event_name == 'workflow_dispatch' && 'Manual' || 'Programado' }}
+          # «Respaldo ✓» = el archivo cifrado se generó. La copia en GitHub es secundaria: si no se guarda (p. ej. espacio del
+          # plan agotado hasta el 01/01/2027) queda como nota en el historial y no como alerta; Drive tiene su propio aviso.
+          GITHUB_OK: ${{ steps.cifrar.outcome == 'success' }}
+          COPIA_OK: ${{ steps.cifrar.outcome == 'success' && steps.artefacto.outcome == 'success' || steps.cifrar.outcome == 'success' && 'false' || '' }}
+          NOTA: "${{ steps.cifrar.outcome == 'success' && steps.artefacto.outcome == 'failure' && 'Nota: sin copia adicional (espacio del plan agotado o error del servicio)' || '' }}"
+          FALLOS: >-
+            ${{ steps.secretos.outcome == 'failure' && 'Verificar secretos; ' || '' }}${{ steps.exportar.outcome == 'failure' && 'Exportar la base de datos; ' || '' }}${{ steps.archivos.outcome == 'failure' && 'Descargar archivos adjuntos; ' || '' }}${{ steps.cifrar.outcome == 'failure' && 'Comprimir y cifrar; ' || '' }}
+          URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          D='{}'; [ -f salida/drive.json ] && D=$(cat salida/drive.json)
+          TAM=$(stat -c %s salida/respaldo-${FECHA:-x}.tar.gz.gpg 2>/dev/null || echo "")
+          USO=$($PG/psql "$DB_URL" -At -c "select coalesce(sum((metadata->>'size')::bigint), 0) || ' ' || count(*) from storage.objects" || echo "")
+          P=$(jq -nc --argjson d "$D" --arg origen "$ORIGEN" --arg gh "$GITHUB_OK" --arg tam "$TAM" --arg uso "$USO" --arg url "$URL" --arg fallos "$FALLOS" --arg nota "$NOTA" --arg copia "$COPIA_OK" --arg usoc "${COPIA_USO_GB:-}" '
+            $d + { origen: $origen, github_ok: ($gh == "true"), copia_ok: $copia, copia_uso_gb: $usoc, copia_limite_gb: (if $usoc != "" then "0.5" else "" end), tamano: $tam, ejecucion_url: $url,
+                   archivos_bytes: ($uso | split(" ")[0] // ""), archivos_n: ($uso | split(" ")[1] // ""),
+                   error: ([ (if $fallos != "" then "Falló: " + ($fallos | rtrimstr("; ")) else empty end), ($d.error // empty), (if $nota != "" then $nota else empty end) ] | join(" · ")) }')
+          echo "$P" | jq 'del(.drive_carpeta_id)'
+          # La consulta va por la entrada estándar: psql -c no reemplaza variables
+          echo "select app.registrar_respaldo(:'p'::jsonb);" | $PG/psql "$DB_URL" -v ON_ERROR_STOP=1 -v p="$P"
+          echo "### Google Drive" >> $GITHUB_STEP_SUMMARY
+          echo "$D" | jq -r 'if .drive_ok == true then "- Subido: \(.drive_archivo) · respaldos en Drive: \(.drive_total)" elif .drive_ok == null then "- Drive no configurado" else "- Error: \(.error)" end' >> $GITHUB_STEP_SUMMARY
+
+      - name: Fallar si no se pudo subir a Drive
+        if: steps.drive.outcome == 'failure'
+        run: |
+          echo "::error::El respaldo quedó en GitHub, pero no se pudo subir a Google Drive. Ver el paso «Subir a Google Drive»."
+          exit 1

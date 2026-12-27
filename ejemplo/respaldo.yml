@@ -1,0 +1,26 @@
+# Copiar en el repositorio de operación de la empresa como .github/workflows/respaldo.yml (rama main).
+# El nombre del archivo debe ser respaldo.yml: el botón «Respaldar ahora» del ERP lo ejecuta por ese nombre.
+# Cambiar solo: empresa y supabase_url. Los secretos se cargan en Settings → Secrets and variables → Actions.
+name: Respaldo
+
+on:
+  schedule:
+    # 03:17 hora de Lima (08:17 UTC). Minuto 17 para evitar la carga de GitHub al inicio de cada hora.
+    - cron: '17 8 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: respaldo
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write   # eliminar las copias adicionales de más de 7 días
+
+jobs:
+  respaldo:
+    uses: CABP-BUSINESS/respaldo-erp/.github/workflows/respaldo.yml@main
+    with:
+      empresa: Mecal
+      supabase_url: https://gxrzavuirneaogaxtdbu.supabase.co
+    secrets: inherit
