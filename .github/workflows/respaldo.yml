@@ -7,7 +7,7 @@
 #   2. Google Drive de la empresa, carpeta «Respaldos ERP»: los 7 más recientes y uno por mes para siempre.
 # Al terminar registra el resultado en el ERP (Sistema → Exportar / respaldo). Ver README para restaurar.
 #
-# Secretos de la empresa (en su repositorio; se pasan con «secrets: inherit»):
+# Secretos de la empresa (en su repositorio; el archivo de la empresa los pasa uno por uno):
 #   DB_URL               cadena de conexión "Session pooler" de su base (Supabase → Connect)
 #   SUPABASE_SECRET_KEY  clave secret de Supabase (Settings → API Keys)
 #   RESPALDO_CLAVE       frase para cifrar el respaldo
@@ -30,6 +30,16 @@ on:
         description: Versión de la herramienta (rama o etiqueta de CABP-BUSINESS/respaldo-erp)
         type: string
         default: main
+    # Se declaran uno por uno: «secrets: inherit» solo funciona entre repositorios de la misma organización,
+    # y cada empresa ejecuta esta herramienta desde su propia cuenta.
+    secrets:
+      DB_URL: { required: true }
+      SUPABASE_SECRET_KEY: { required: true }
+      RESPALDO_CLAVE: { required: true }
+      DRIVE_CLIENT_ID: { required: false }
+      DRIVE_CLIENT_SECRET: { required: false }
+      DRIVE_REFRESH_TOKEN: { required: false }
+      GH_USO_TOKEN: { required: false }
 
 jobs:
   respaldo:
